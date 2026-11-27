@@ -20,15 +20,14 @@ description: >
 
 ## 多实例台账（事实源）
 
-个人部署清单维护在 **agent-data**（不进本开源仓，避免把私有 URL/节点写死进镜像）：
+个人部署清单维护在 **senv**（不进本开源仓，避免把私有 URL/节点写死进镜像）：
 
-```text
-{agent-data}/profile/services/transit/instances.md
+```bash
+senv ledger get default:service.transit        # 服务总览与活跃实例
+senv tree get personal:transit/instances.md    # 多实例明细（可选）
 ```
 
-用 `agent-data` skill 的 `locate.sh` 定位仓库根。没有 agent-data 时，用环境变量
-`TRANSIT_INSTANCES_PATH` 指向同结构的本地文件；仍没有则只按用户点名的 base URL 操作，
-并提示补登记。
+没有 senv 或未维护该条目时，用环境变量 `TRANSIT_INSTANCES_PATH` 指向同结构的本地文件；仍没有则只按用户点名的 base URL 操作，并提示补登记。
 
 条目模板见同目录 [`instances.example.md`](instances.example.md)。每条至少含：
 
@@ -122,7 +121,7 @@ curl -fsS "{base}/skill.md" -o transit-SKILL.md
 
 ## 登记 / 更新实例
 
-1. 打开 `{agent-data}/profile/services/transit/instances.md`（或 `TRANSIT_INSTANCES_PATH`）。
+1. 更新 `senv ledger append default:service.transit` / `senv tree set personal:transit/instances.md`（或 `TRANSIT_INSTANCES_PATH` 指向的本地文件）。
 2. 按 `instances.example.md` 追加或改字段；`status=planned` 未上线的不要自动路由选中。
 3. 凭据只写 senv 组名与键名，不写值。
 4. 改完可用「列实例」向用户确认一张表：`id | base_url | use_when | status`。
