@@ -16,7 +16,17 @@ from .landing import render_landing_page
 from .routers.access import router as access_router
 from .routers.files import router as files_router
 from .routers.pages import router as pages_router
+from .routers.stats import router as stats_router
 from .skill_doc import load_skill_markdown
+from .stats.collector import (
+    AccessLogEvent,
+    extract_client_ip,
+    normalize_route_template,
+    resolve_auth_outcome,
+    sanitize_text,
+    should_skip_path,
+    stats_collector,
+)
 
 # 配置日志
 logging.basicConfig(
@@ -34,10 +44,12 @@ async def lifespan(app: FastAPI):
     print(f"🚀 {settings.app_name} v{settings.app_version} starting...")
     print(f"📁 Data directory: {settings.data_dir.absolute()}")
     print(f"🔌 Service port: {settings.port}")
+    await stats_collector.start()
 
     yield
 
     # 关闭时
+    await stats_collector.stop()
     print(f"👋 {settings.app_name} shutting down...")
 
 
@@ -72,13 +84,40 @@ async def access_log_middleware(request: Request, call_next):
     path = request.url.path
 
     # 执行请求
+    start_mono = time.monotonic()
     response = await call_next(request)
 
     # 计算处理时间
     process_time = time.time() - start_time
+    duration_ms = max(0, int((time.monotonic() - start_mono) * 1000))
 
     # 获取响应信息
     status_code = response.status_code
+
+    # 异步采集接口访问统计（降噪过滤 + 路由模板归一化 + 脱敏）
+    if settings.api_stats_enabled and not should_skip_path(path, status_code):
+        auth_meta = getattr(request.state, "api_stats_auth", None) or {}
+        err_code = auth_meta.get("error_code") if status_code >= 400 else None
+        if status_code >= 400 and not err_code:
+            err_code = f"http_{status_code}"
+        stats_collector.enqueue(
+            AccessLogEvent(
+                occurred_at=int(time.time() * 1000),
+                method=method.upper(),
+                route_template=normalize_route_template(request, status_code),
+                status_code=status_code,
+                duration_ms=duration_ms,
+                auth_type=auth_meta.get("auth_type", "anonymous"),
+                user_id=None,
+                api_key_id=auth_meta.get("api_key_id"),
+                api_key_prefix=auth_meta.get("api_key_prefix"),
+                api_key_name=auth_meta.get("api_key_name"),
+                auth_outcome=resolve_auth_outcome(status_code),
+                client_ip=sanitize_text(client_ip, max_len=64) or extract_client_ip(request),
+                user_agent=sanitize_text(request.headers.get("user-agent"), max_len=200),
+                error_code=err_code,
+            )
+        )
 
     # 构建日志消息
     log_parts = [
@@ -131,8 +170,9 @@ app.add_middleware(
 )
 
 # 注册路由
-# 顺序敏感：文件路由的下载路径首段是变量，会吃掉 /public、/protect、/f、/pages
-# 这类路径，必须让访问与页面托管路由先注册，否则它们会静默落到文件路由上
+# 顺序敏感：文件路由的下载路径首段是变量，会吃掉 /public、/protect、/f、/pages、/stats
+# 这类路径，必须让访问、页面托管与统计路由先注册，否则它们会静默落到文件路由上
+app.include_router(stats_router, tags=["stats"])
 app.include_router(access_router, tags=["access"])
 app.include_router(pages_router, tags=["pages"])
 app.include_router(files_router, tags=["files"])

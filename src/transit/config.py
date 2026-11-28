@@ -49,6 +49,12 @@ class Settings(BaseSettings):
     # 用于上传文件
     write_tokens: str = ""
 
+    # 接口访问统计配置
+    api_stats_enabled: bool = True
+    api_stats_retention_days: int = 30
+    api_stats_lan_cidrs: str = ""
+    api_stats_lan_hosts: str = ""
+
     @property
     def read_token_list(self) -> List[str]:
         """获取读 token 列表"""
@@ -62,6 +68,20 @@ class Settings(BaseSettings):
         if not self.write_tokens:
             return []
         return [token.strip() for token in self.write_tokens.split(",") if token.strip()]
+
+    @property
+    def api_stats_lan_cidr_list(self) -> List[str]:
+        """获取额外允许的内网 CIDR 列表"""
+        if not self.api_stats_lan_cidrs:
+            return []
+        return [item.strip() for item in self.api_stats_lan_cidrs.split(",") if item.strip()]
+
+    @property
+    def api_stats_lan_host_list(self) -> List[str]:
+        """获取额外允许的内网 Host 列表"""
+        if not self.api_stats_lan_hosts:
+            return []
+        return [item.strip() for item in self.api_stats_lan_hosts.split(",") if item.strip()]
 
 
 # 全局配置实例

@@ -12,6 +12,7 @@
 四种传法完全等价，都拿同一份 READ_TOKENS / WRITE_TOKENS 白名单校验。
 """
 
+import hashlib
 from typing import Optional
 
 from fastapi import HTTPException, Request, Security
@@ -21,6 +22,34 @@ from .config import settings
 
 # 定义安全方案（auto_error=False：缺失时不直接拒绝，留给下面的多来源提取统一处理）
 security = HTTPBearer(auto_error=False)
+
+
+def token_hash8(token: str) -> str:
+    """计算 token 的 sha256 前 8 位，用于脱敏归因（绝不记录明文）"""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:8]
+
+
+def build_token_attribution(token: str, kind: str) -> dict:
+    """构造已校验 token 的脱敏归因元数据"""
+    hash8 = token_hash8(token)
+    return {
+        "auth_type": "api_key",
+        "api_key_id": hash8,
+        "api_key_prefix": f"tok_{hash8}",
+        "api_key_name": f"{kind}-token#{hash8}",
+    }
+
+
+def has_presented_token(request: Request) -> bool:
+    """非破坏性检查请求是否携带了任意 token（用于 /stats* 门禁拦截）"""
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if auth_header:
+        return True
+    if (request.headers.get("x-auth-token") or "").strip():
+        return True
+    if (request.query_params.get("token") or "").strip():
+        return True
+    return False
 
 
 async def _extract_token(
@@ -117,6 +146,13 @@ async def _require_token(
 
     token = await _extract_token(request, credentials)
     if not token:
+        request.state.api_stats_auth = {
+            "auth_type": "anonymous",
+            "api_key_id": None,
+            "api_key_prefix": None,
+            "api_key_name": None,
+            "error_code": "missing_token",
+        }
         raise HTTPException(
             status_code=401,
             detail="Missing authentication token",
@@ -124,12 +160,20 @@ async def _require_token(
         )
 
     if token not in allowed:
+        request.state.api_stats_auth = {
+            "auth_type": "invalid_key",
+            "api_key_id": None,
+            "api_key_prefix": None,
+            "api_key_name": None,
+            "error_code": "invalid_token",
+        }
         raise HTTPException(
             status_code=401,
             detail=f"Invalid {kind} token",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    request.state.api_stats_auth = build_token_attribution(token, kind)
     return token
 
 
