@@ -20,7 +20,7 @@ docker run -d -p 9201:9201 -p 9202:9202 -p 9200:9200 -v $(pwd)/data:/app/data tr
 **端口说明**：
 - `9200`: 服务端口（同时支持读写，推荐使用）
 - `9201`: 读端口（仅 GET/HEAD）
-- `9202`: 写端口（仅 POST/PUT）
+- `9202`: 写端口（仅 POST/PUT/DELETE）
 
 ### 方式 3: 本地开发
 
@@ -160,6 +160,26 @@ curl -X PUT "http://localhost:9202/voice/meeting.mp3?expires_in=3600" \
 
 - 非全端兼容格式（`.ogg`/`.oga`/`.opus`/`.webm`/`.flac`）会返回 `compatibility_warning` 提示 iOS 兼容风险；`.amr`/`.silk` 与非音频文件返回 `400`。
 - 打开返回的 `play_url` 即可在桌面或移动端网页直接播放（支持拖动进度、±15s、倍速切换及到期倒计时）；使用该链接 token 拼接 `/protect/...`、`/f/...` 或 `/public/...` 均返回 `404`。
+
+## 撤销 / 删除分享
+
+需要写凭据（支持服务端口 `9200` 或 Caddy 写端口 `9202`）：
+
+```bash
+# 撤销语音分享
+curl -X DELETE http://localhost:9200/v/<voice-token> \
+  -H "Authorization: Bearer <write-token>"
+
+# 撤销普通文件（按凭据，兼容 /protect 与 /f）
+curl -X DELETE http://localhost:9200/protect/<file-token> \
+  -H "Authorization: Bearer <write-token>"
+
+# 撤销公开文件（按编码文件名）
+curl -X DELETE http://localhost:9200/public/<encoded_filename> \
+  -H "Authorization: Bearer <write-token>"
+```
+
+- 成功返回 `200 OK` + `Cache-Control: no-store` JSON 回执（不含明文 `token`），不存在或跨命名空间返回 `404`。
 
 ## 文件上传
 
@@ -336,7 +356,7 @@ A: 默认限制为 100MB。可以通过环境变量 `MAX_FILE_SIZE` 调整。
 
 ### Q: 文件会保存多久？
 
-A: 文件会永久保存，直到手动删除。建议定期清理 `data` 目录。
+A: 未设置 `expires_in` 的文件永久保存，直到通过 `DELETE` 接口或 `scripts/manage.py delete/clean` 手动删除。设置了 `expires_in` 的文件在到期后立即返回 `410 Gone`，并在超过 `EXPIRY_GRACE_SECONDS`（默认 300 秒）宽限期后由进程内清盘任务自动删除磁盘内容、保留 `.meta` 作为 410 墓碑，需要彻底清理墓碑时可用 `DELETE` 接口或 `scripts/manage.py clean --expired --yes`。
 
 ### Q: 如何限制访问权限？
 

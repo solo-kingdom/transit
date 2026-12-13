@@ -95,7 +95,7 @@ docker-compose down
 
 - `9200`: 服务端口（同时支持读写，推荐使用）
 - `9201`: Caddy 读端口（仅允许 GET/HEAD 方法）
-- `9202`: Caddy 写端口（仅允许 POST/PUT 方法）
+- `9202`: Caddy 写端口（仅允许 POST/PUT/DELETE 方法）
 
 **常用操作**：
 
@@ -146,7 +146,7 @@ docker run -d \
 
 - `9200`: 服务端口（同时支持读写，推荐使用）
 - `9201`: 读端口（仅允许 GET/HEAD 方法）
-- `9202`: 写端口（仅允许 POST/PUT 方法）
+- `9202`: 写端口（仅允许 POST/PUT/DELETE 方法）
 
 ### 本地开发
 
@@ -222,9 +222,47 @@ curl -T report.pdf "http://localhost:9200/report.pdf?expires_in=604800"
 ```
 
 - 过期后，访问链接与按编码名下载 / 查元信息都返回 **`410 Gone`**（区分「过期」与「不存在」的 404）
-- 过期文件不会被自动删除，需要空间时可再用 `scripts/manage.py clean --days N` 清理
+- 进程内后台清盘任务会定期扫描过期文件，在超过 `EXPIRY_GRACE_SECONDS`（默认 300 秒）宽限期后自动删除磁盘上的文件内容释放空间，并保留 `.meta.{encoded}.json`（写回 `content_purged_at`）与内存索引作为 **410 墓碑**，使访问/播放/下载/元信息等 5 处读入口持续返回 `410 Gone`；如需手动立即清理，可调用 `DELETE` 接口或运行 `scripts/manage.py clean --expired --yes`
 - `expires_in` 不是正整数时返回 `400`
 - 升级前上传、元信息里没有 `expires_at` 的老文件视为永不过期
+
+### 撤销 / 删除分享
+
+上传方持有写凭据时（`AUTH_ENABLED=true` 须提供 `WRITE_TOKENS`，传 per-file token、读 token 或匿名均返回 `401`），可通过 `DELETE` 接口立即硬删分享内容与元信息（也可走 Caddy `9202` 写端口）：
+
+```bash
+# 撤销语音分享（仅允许删除 share_mode == "voice"）
+curl -X DELETE http://localhost:9200/v/<voice-token> \
+  -H "Authorization: Bearer <write-token>"
+
+# 撤销普通文件（受保护/公开文件均可按凭据删除；支持 /protect/{token}[/{filename}] 与 /f/{token}[/{filename}]）
+curl -X DELETE http://localhost:9200/protect/<file-token> \
+  -H "Authorization: Bearer <write-token>"
+
+# 撤销公开文件（按编码名删除；受保护文件或语音分享走此路径返回 404）
+curl -X DELETE http://localhost:9200/public/<encoded_filename> \
+  -H "Authorization: Bearer <write-token>"
+```
+
+返回 `200 OK` + `Cache-Control: no-store`：
+
+```json
+{
+  "deleted": true,
+  "share_mode": "voice",
+  "title": "团队周会语音",
+  "original_filename": "voice.m4a",
+  "file_size": 1048576,
+  "upload_time": "2026-12-13T16:10:00",
+  "content_removed": true,
+  "was_expired": false
+}
+```
+
+- 响应体**绝不回显明文 `token`**。
+- 不存在、跨命名空间调用或重复删除统一返回 `404`；语音分享删除后，已签发的 180 秒短效播放票据与 `/ticket` 续期会立即失效返回 `404`。
+- 对已过期或已清盘保留的 410 墓碑执行 `DELETE` 会彻底移除残留内容（若有）与 `.meta` 墓碑，返回 `200 OK`（`was_expired: true`；对已清盘墓碑删除时 `content_removed: false`），之后再次访问变为 `404`。
+- 本期不包含 `/pages` 页面删除。
 
 ### 访问文件
 
@@ -280,12 +318,16 @@ curl http://localhost:9200/AbCdEf123456.txt/file.txt/meta
 - `POST /` - 上传文件（multipart；可选 `expires_in` / `path` / `protected`）
 - `PUT /` 和 `PUT /{upload_path}` - 上传文件（裸 body；可选 query `expires_in` / `path` / `protected`）
 - `POST /voice` 和 `PUT /voice/{filename}` - 上传语音分享（音频格式校验；可选 `expires_in` / `title`；需写凭据）
+- `DELETE /v/{token}` - 撤销删除语音分享（仅限 `share_mode == "voice"`；需写凭据）
 - `GET /v/{token}` - 语音分享网页播放页（自定义播放器，种下 `HttpOnly` 会话 Cookie 与短效票据）
 - `GET /v/{token}/ticket` - 纯 GET 续期短效播放票据（兼容 `9201` 读端口）
 - `GET` / `HEAD /v/{token}/stream` - 语音播放流接口（校验短效票据、Cookie 与来源，支持 Range `206`）
 - `GET /protect/{token}/{original_filename}` - 受保护文件（上传默认返回形态）
+- `DELETE /protect/{token}` / `DELETE /protect/{token}/{original_filename}` - 按凭据撤销删除文件（仅限 `share_mode == "file"`；需写凭据）
 - `GET /public/{encoded_filename}/{original_filename}` - 公开文件
+- `DELETE /public/{encoded_filename}` / `DELETE /public/{encoded_filename}/{original_filename}` - 按编码名撤销删除公开文件（需写凭据）
 - `GET /f/{token}/{original_filename}` - `/protect` 的兼容别名
+- `DELETE /f/{token}` / `DELETE /f/{token}/{original_filename}` - `/protect` 删除的兼容别名（需写凭据）
 - `GET /protect/{token}/{category}/{slug}/` - 受保护页面入口
 - `GET /{encoded_filename}/{original_filename}` - 按编码文件名下载文件（旧链接，仍可用）
 - `GET /{encoded_filename}/{original_filename}/meta` - 获取文件元信息
@@ -439,20 +481,23 @@ curl -X POST http://localhost:9200/pages/assets \
 | `VOICE_SIGNING_SECRET`   | 语音播放票据 HMAC 密钥    | 空（进程内存随机）   |
 | `VOICE_TICKET_TTL_SECONDS` | 语音短效票据有效期（秒） | 180                  |
 | `VOICE_REQUIRE_COOKIE`   | 语音流是否强绑播放 Cookie | true                 |
+| `EXPIRY_SWEEP_ENABLED`   | 是否启用到期自动清盘      | true                 |
+| `EXPIRY_SWEEP_INTERVAL_SECONDS` | 到期清盘扫描间隔（秒，>=5） | 300               |
+| `EXPIRY_GRACE_SECONDS`   | 到期后内容清盘宽限期（秒，>=0） | 300             |
 
 **端口说明**：
 
 - 镜像内部 transit 服务监听 `127.0.0.1:9000`
 - Caddy 作为反向代理，暴露三个端口：
-  - `9202`: 写端口（仅允许 POST/PUT）
+  - `9202`: 写端口（仅允许 POST/PUT/DELETE）
   - `9201`: 读端口（仅允许 GET/HEAD）
   - `9200`: 服务端口（同时支持所有方法）
 
 **DOWNLOAD_HOST 配置说明**：
 
-- 如果不设置，系统会自动检测本机 IP 地址
-- 可以设置为域名（如 `example.com`）或 IP 地址（如 `192.168.1.100`）
-- 在容器环境或反向代理后，建议显式设置此参数
+- 默认留空时，协议按 `request.url.scheme` / `X-Forwarded-Proto` 自动判断（HTTPS 返回 `https://`），主机优先取 `X-Forwarded-Host` 首段，其次回退请求 URL（仅非标准端口拼接 `:port`）
+- 配置为裸主机名或 IP（如 `transit.example.com` 或 `192.168.1.100`）时，自动按是否经 HTTPS 访问（含 `X-Forwarded-Proto: https`）拼接 `https://` 或 `http://`
+- 配置以 `http://` 或 `https://` 开头时，直接保留所指定的协议前缀（忽略大小写并去除末尾 `/`）
 
 ### 认证配置
 
@@ -488,7 +533,7 @@ curl -H "Authorization: Bearer read123" http://localhost:9200/AbCdEf123456.txt/f
 **认证说明**：
 
 - `READ_TOKENS`：按编码文件名下载（旧路径）与查询 `/meta` 时使用（**meta 受保护状态不变**）
-- `WRITE_TOKENS`：上传文件、发布页面 / 共享资源时使用
+- `WRITE_TOKENS`：上传文件、发布页面 / 共享资源及调用 `DELETE` 撤销分享时使用
 - 多个 token 用逗号分隔；命中第一个非空来源即用它校验，不叠加
 - 缺凭据返回 `401 Missing authentication token`，凭据不在白名单返回 `401 Invalid <read|write> token`
 - 裸 body 的 `PUT /{upload_path}` 上传请求体就是文件本身，鉴权不会去读它，因此只能走请求头或 query，不能用表单 `token`
@@ -542,8 +587,8 @@ curl -F category=guide -F slug=private -F title=密 -F desc=摘要 \
 
 **端口说明**：
 
-- **9202 端口（写端口）**：仅允许 POST/PUT 方法
-  - 用于上传文件
+- **9202 端口（写端口）**：仅允许 POST/PUT/DELETE 方法
+  - 用于上传文件、发布页面与撤销分享
   - 自动拒绝 GET/HEAD 请求（除了 /health 和 / 路径）
 - **9201 端口（读端口）**：仅允许 GET/HEAD 方法
   - 用于下载文件和查询元信息
@@ -609,7 +654,7 @@ transit/
 ### 统计文件信息
 
 ```bash
-# 统计所有文件信息
+# 统计所有文件信息（含已清盘墓碑数，总大小按磁盘现存内容文件统计）
 python scripts/manage.py stats
 
 # 统计指定用户的文件信息
@@ -622,11 +667,27 @@ python scripts/manage.py stats --detail
 ### 列出文件
 
 ```bash
-# 列出所有文件
+# 列出所有文件（含 token、title、protected 及待清盘/已清盘墓碑状态）
 python scripts/manage.py list
+
+# 以 JSON 数组输出
+python scripts/manage.py list --json
 
 # 列出指定用户的文件
 python scripts/manage.py list -u username
+```
+
+### 删除单个文件或语音分享
+
+```bash
+# 按访问凭据删除（交互确认）
+python scripts/manage.py delete --token <token>
+
+# 跳过交互确认并输出 JSON 回执（不含明文 token）
+python scripts/manage.py delete --token <token> --yes --json
+
+# 按编码文件名删除
+python scripts/manage.py delete --encoded <encoded_filename> --yes
 ```
 
 ### 清理文件
@@ -644,11 +705,11 @@ python manage.py clean --days 7
 # 清理指定用户 30 天前的文件
 python manage.py clean -u username --days 30
 
-# 强制清理（不需要确认）
+# 强制清理（不需要确认；支持 --force 与 --yes）
 python scripts/manage.py clean --force
 
-# 仅清理已过期的文件（含过期语音分享）
-python scripts/manage.py clean --expired --force
+# 仅清理已过期的文件与已清盘墓碑（分别统计删除内容文件数与清理元信息/墓碑数）
+python scripts/manage.py clean --expired --yes
 ```
 
 ### 在 Docker 容器中使用

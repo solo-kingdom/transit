@@ -4,7 +4,6 @@
 """
 
 from pathlib import Path
-from typing import Optional, List
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -61,33 +60,48 @@ class Settings(BaseSettings):
     voice_ticket_ttl_seconds: int = 180
     voice_require_cookie: bool = True
 
+    # 到期自动清盘配置（到期超过宽限期后删除磁盘内容文件，保留 .meta 作 410 墓碑）
+    expiry_sweep_enabled: bool = True
+    expiry_sweep_interval_seconds: int = 300
+    expiry_grace_seconds: int = 300
+
     @property
-    def read_token_list(self) -> List[str]:
+    def read_token_list(self) -> list[str]:
         """获取读 token 列表"""
         if not self.read_tokens:
             return []
         return [token.strip() for token in self.read_tokens.split(",") if token.strip()]
 
     @property
-    def write_token_list(self) -> List[str]:
+    def write_token_list(self) -> list[str]:
         """获取写 token 列表"""
         if not self.write_tokens:
             return []
         return [token.strip() for token in self.write_tokens.split(",") if token.strip()]
 
     @property
-    def api_stats_lan_cidr_list(self) -> List[str]:
+    def api_stats_lan_cidr_list(self) -> list[str]:
         """获取额外允许的内网 CIDR 列表"""
         if not self.api_stats_lan_cidrs:
             return []
         return [item.strip() for item in self.api_stats_lan_cidrs.split(",") if item.strip()]
 
     @property
-    def api_stats_lan_host_list(self) -> List[str]:
+    def api_stats_lan_host_list(self) -> list[str]:
         """获取额外允许的内网 Host 列表"""
         if not self.api_stats_lan_hosts:
             return []
         return [item.strip() for item in self.api_stats_lan_hosts.split(",") if item.strip()]
+
+    @property
+    def effective_expiry_sweep_interval_seconds(self) -> int:
+        """清盘轮询周期（运行时钳制 >= 5 秒）"""
+        return max(5, int(self.expiry_sweep_interval_seconds))
+
+    @property
+    def effective_expiry_grace_seconds(self) -> int:
+        """到期清盘宽限期（运行时钳制 >= 0 秒）"""
+        return max(0, int(self.expiry_grace_seconds))
 
 
 # 全局配置实例

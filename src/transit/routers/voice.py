@@ -133,7 +133,7 @@ def _save_voice_payload(
 
 
 def _resolve_voice_meta(token: str):
-    """按分享 token 反查并校验确为语音分享资源"""
+    """按分享 token 反查并校验确为语音分享资源（内容已清盘时仍返回 meta 以便判 410）"""
     encoded_filename = file_service.find_by_token(token)
     if not encoded_filename:
         return None, None
@@ -143,9 +143,6 @@ def _resolve_voice_meta(token: str):
         return None, None
 
     file_path = file_service.get_file_path(encoded_filename)
-    if file_path is None:
-        return None, None
-
     return meta, file_path
 
 
@@ -209,13 +206,35 @@ async def upload_voice_put(
     )
 
 
+@router.delete("/v/{token}")
+async def delete_voice_share(
+    token: Annotated[str, PathParam(description="语音分享凭据")],
+    write_token: Annotated[str | None, Depends(verify_write_token)] = None,
+):
+    """撤销并硬删语音分享资源（需写凭据）"""
+    try:
+        result = file_service.delete_by_token(token, expected_share_mode="voice")
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"Failed to delete voice share: {e!s}") from e
+    if result is None:
+        raise HTTPException(status_code=404, detail="Voice share not found")
+    return JSONResponse(
+        content=result.to_payload(),
+        status_code=200,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @router.get("/v/{token}", response_class=HTMLResponse)
 async def voice_player_page(
     request: Request,
     token: Annotated[str, PathParam(description="语音分享凭据")],
 ):
     """语音分享播放页：种下 HttpOnly 会话 Cookie 并内嵌短效播放票据"""
-    meta, _ = _resolve_voice_meta(token)
+    meta, file_path = _resolve_voice_meta(token)
     if meta is None:
         return HTMLResponse(
             render_voice_not_found_page(),
@@ -228,6 +247,13 @@ async def voice_player_page(
         return HTMLResponse(
             render_voice_expired_page(display_title, meta.expires_at),
             status_code=410,
+            headers=_page_headers(),
+        )
+
+    if file_path is None:
+        return HTMLResponse(
+            render_voice_not_found_page(),
+            status_code=404,
             headers=_page_headers(),
         )
 
@@ -273,12 +299,15 @@ async def refresh_voice_ticket(
     if deny_reason:
         raise HTTPException(status_code=403, detail=deny_reason)
 
-    meta, _ = _resolve_voice_meta(token)
+    meta, file_path = _resolve_voice_meta(token)
     if meta is None:
         raise HTTPException(status_code=404, detail="Voice share not found")
 
     if file_service.is_expired(meta):
         raise HTTPException(status_code=410, detail="Voice share has expired")
+
+    if file_path is None:
+        raise HTTPException(status_code=404, detail="Voice share not found")
 
     sid = _valid_cookie_sid(request.cookies.get(VOICE_COOKIE_NAME))
     if settings.voice_require_cookie and not sid:
@@ -309,11 +338,14 @@ async def stream_voice_audio(
         raise HTTPException(status_code=403, detail=deny_reason)
 
     meta, file_path = _resolve_voice_meta(token)
-    if meta is None or file_path is None:
+    if meta is None:
         raise HTTPException(status_code=404, detail="Voice share not found")
 
     if file_service.is_expired(meta):
         raise HTTPException(status_code=410, detail="Voice share has expired")
+
+    if file_path is None:
+        raise HTTPException(status_code=404, detail="Voice share not found")
 
     sid = _valid_cookie_sid(request.cookies.get(VOICE_COOKIE_NAME))
     if not verify_ticket(t, token, sid):

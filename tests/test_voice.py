@@ -578,7 +578,7 @@ def test_manage_script_flat_scan_and_clean_expired(tmp_path: Path):
         check=True,
     )
     assert "分享模式: voice" in list_proc.stdout
-    assert "[已过期]" in list_proc.stdout
+    assert "[已过期·待清盘]" in list_proc.stdout
 
     clean_proc = subprocess.run(
         [sys.executable, str(MANAGE_SCRIPT), "clean", "--expired", "--force"],

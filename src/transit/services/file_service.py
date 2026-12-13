@@ -1,24 +1,54 @@
 """
 文件处理服务模块
-实现文件上传、下载、编码等核心功能
+实现文件上传、下载、编码、撤销删除与到期清盘核心功能
 """
 
 import json
+import logging
 import os
 import secrets
-import shutil
+import threading
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal
 
 from ..config import settings
 from ..content import detect_content_type
 from ..models.meta import FileMeta
 
+logger = logging.getLogger(__name__)
+
 # 元信息文件名形态：.meta.{编码文件名}.json，与文件同放在数据目录下
 META_PREFIX = ".meta."
 META_SUFFIX = ".json"
+
+
+@dataclass(frozen=True, slots=True)
+class DeleteResult:
+    """文件/语音撤销删除结果（不含明文 token）"""
+
+    share_mode: Literal["file", "voice"]
+    title: str
+    original_filename: str
+    file_size: int
+    upload_time: datetime
+    content_removed: bool
+    was_expired: bool
+
+    def to_payload(self) -> dict[str, object]:
+        """构造统一删除 JSON 回执（严禁回显明文 token）"""
+        return {
+            "deleted": True,
+            "share_mode": self.share_mode,
+            "title": self.title,
+            "original_filename": self.original_filename,
+            "file_size": self.file_size,
+            "upload_time": self.upload_time.isoformat(),
+            "content_removed": self.content_removed,
+            "was_expired": self.was_expired,
+        }
 
 
 class FileService:
@@ -29,10 +59,13 @@ class FileService:
         self.max_file_size = settings.max_file_size
         self.remove_exec_permission = settings.remove_exec_permission
 
+        # 保护 _token_index 懒构建/写入/弹出、硬删及清盘写回的线程重入锁
+        self._lock = threading.RLock()
+
         # 访问凭据 -> 编码文件名 的反查索引
         # 访问路径是热路径（一次播放会发多次分段请求），逐请求扫元信息文件不可接受；
         # 这里只缓存本进程写入的内容，首次访问时构建，进程重启后重建
-        self._token_index: Optional[dict[str, str]] = None
+        self._token_index: dict[str, str] | None = None
 
         # 确保数据目录存在
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -47,16 +80,9 @@ class FileService:
         Returns:
             编码后的文件名（保留原始扩展名）
         """
-        # 使用 UUID 生成唯一标识符
         unique_id = str(uuid.uuid4())
-
-        # 获取文件扩展名
         ext = Path(original_filename).suffix
-
-        # 组合成新文件名
-        encoded_filename = f"{unique_id}{ext}"
-
-        return encoded_filename
+        return f"{unique_id}{ext}"
 
     def generate_token(self) -> str:
         """
@@ -76,7 +102,7 @@ class FileService:
 
         for meta_path in self.data_dir.glob(f"{META_PREFIX}*{META_SUFFIX}"):
             try:
-                with open(meta_path, "r", encoding="utf-8") as f:
+                with open(meta_path, encoding="utf-8") as f:
                     data = json.load(f)
             except (OSError, json.JSONDecodeError):
                 continue
@@ -88,9 +114,15 @@ class FileService:
 
         return index
 
-    def find_by_token(self, token: str) -> Optional[str]:
+    def _ensure_token_index_locked(self) -> dict[str, str]:
+        """懒加载访问凭据索引（调用方需持有 self._lock）"""
+        if self._token_index is None:
+            self._token_index = self._build_token_index()
+        return self._token_index
+
+    def find_by_token(self, token: str) -> str | None:
         """
-        按访问凭据反查编码文件名
+        按访问凭据反查编码文件名（带磁盘元信息缺失时的索引自愈）
 
         Args:
             token: 访问凭据
@@ -101,12 +133,20 @@ class FileService:
         if not token:
             return None
 
-        if self._token_index is None:
-            self._token_index = self._build_token_index()
+        with self._lock:
+            index = self._ensure_token_index_locked()
+            encoded_filename = index.get(token)
+            if not encoded_filename:
+                return None
 
-        return self._token_index.get(token)
+            name = self._safe_encoded_name(encoded_filename)
+            if name is None or not self.get_meta_path(name).exists():
+                index.pop(token, None)
+                return None
 
-    def _safe_encoded_name(self, encoded_filename: str) -> Optional[str]:
+            return name
+
+    def _safe_encoded_name(self, encoded_filename: str) -> str | None:
         """
         校验编码文件名
 
@@ -131,7 +171,7 @@ class FileService:
 
         return encoded_filename
 
-    def get_file_path(self, encoded_filename: str) -> Optional[Path]:
+    def get_file_path(self, encoded_filename: str) -> Path | None:
         """
         把编码文件名解析为数据目录内的普通文件
 
@@ -175,6 +215,24 @@ class FileService:
         """
         return self.data_dir / f"{META_PREFIX}{encoded_filename}{META_SUFFIX}"
 
+    def _write_meta_atomic(self, meta_path: Path, meta: FileMeta) -> None:
+        """同目录临时文件 + os.replace 原子写入元信息"""
+        tmp_path = meta_path.parent / f".tmp.{os.getpid()}.{uuid.uuid4().hex}.meta"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    meta.model_dump(mode="json"),
+                    f,
+                    ensure_ascii=False,
+                    indent=2,
+                    default=str,
+                )
+                f.flush()
+            os.replace(tmp_path, meta_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
     def save_meta(
         self,
         encoded_filename: str,
@@ -183,7 +241,7 @@ class FileService:
         remote_address: str,
         token: str,
         content_type: str,
-        expires_in: Optional[int] = None,
+        expires_in: int | None = None,
         protected: bool = True,
         share_mode: Literal["file", "voice"] = "file",
         allow_download: bool = True,
@@ -225,14 +283,10 @@ class FileService:
         )
 
         meta_path = self.get_meta_path(encoded_filename)
-
-        # 保存为 JSON 文件
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(meta.model_dump(mode="json"), f, ensure_ascii=False, indent=2, default=str)
-
+        self._write_meta_atomic(meta_path, meta)
         return meta
 
-    def get_meta(self, encoded_filename: str) -> Optional[FileMeta]:
+    def get_meta(self, encoded_filename: str) -> FileMeta | None:
         """
         读取文件元信息
 
@@ -252,16 +306,25 @@ class FileService:
             return None
 
         try:
-            with open(meta_path, "r", encoding="utf-8") as f:
+            with open(meta_path, encoding="utf-8") as f:
                 data = json.load(f)
-                # 将字符串时间转换回 datetime
                 if isinstance(data.get("upload_time"), str):
                     data["upload_time"] = datetime.fromisoformat(data["upload_time"])
                 return FileMeta(**data)
-        except (json.JSONDecodeError, KeyError, ValueError):
+        except (OSError, json.JSONDecodeError, KeyError, ValueError):
             return None
 
-    def is_expired(self, meta: Optional[FileMeta]) -> bool:
+    def _align_now(self, now: datetime | None, reference: datetime) -> datetime:
+        """将当前时间与参考时间（如 expires_at）对齐时区"""
+        if now is None:
+            return datetime.now(tz=reference.tzinfo)
+        if now.tzinfo is None and reference.tzinfo is not None:
+            return now.replace(tzinfo=reference.tzinfo)
+        if now.tzinfo is not None and reference.tzinfo is None:
+            return now.replace(tzinfo=None)
+        return now
+
+    def is_expired(self, meta: FileMeta | None, now: datetime | None = None) -> bool:
         """
         判断元信息是否已过期
 
@@ -270,6 +333,7 @@ class FileService:
 
         Args:
             meta: 文件元信息，可以为 None
+            now: 可选参考当前时间
 
         Returns:
             是否已过期
@@ -277,21 +341,21 @@ class FileService:
         if meta is None or meta.expires_at is None:
             return False
 
-        now = datetime.now(tz=meta.expires_at.tzinfo)
-        return now >= meta.expires_at
+        current = self._align_now(now, meta.expires_at)
+        return current >= meta.expires_at
 
     def save_file(
         self,
         file_content: bytes,
         original_filename: str,
         remote_address: str,
-        declared_content_type: Optional[str] = None,
-        expires_in: Optional[int] = None,
+        declared_content_type: str | None = None,
+        expires_in: int | None = None,
         protected: bool = True,
         share_mode: Literal["file", "voice"] = "file",
         allow_download: bool = True,
         title: str = "",
-        content_type_override: Optional[str] = None,
+        content_type_override: str | None = None,
     ) -> tuple[str, FileMeta]:
         """
         保存上传的文件
@@ -314,11 +378,9 @@ class FileService:
         Raises:
             ValueError: 文件大小超过限制
         """
-        # 检查文件大小
         if len(file_content) > self.max_file_size:
             raise ValueError(f"File size exceeds maximum limit of {self.max_file_size} bytes")
 
-        # 生成编码文件名，并确保唯一（UUID 冲突概率极低，这里只是防御性检查）
         encoded_filename = self.generate_encoded_filename(original_filename)
         file_path = self.data_dir / encoded_filename
 
@@ -326,21 +388,17 @@ class FileService:
             encoded_filename = self.generate_encoded_filename(original_filename)
             file_path = self.data_dir / encoded_filename
 
-        # 保存文件
         with open(file_path, "wb") as f:
             f.write(file_content)
 
-        # 移除执行权限（安全措施）
         if self.remove_exec_permission:
             self._remove_exec_permission(file_path)
 
-        # 生成访问凭据与内容类型
         token = self.generate_token()
         content_type = content_type_override or detect_content_type(
             original_filename, declared_content_type
         )
 
-        # 保存元信息
         meta = self.save_meta(
             encoded_filename=encoded_filename,
             original_filename=original_filename,
@@ -355,13 +413,186 @@ class FileService:
             title=title,
         )
 
-        # 写入索引，使新文件立刻可被反查到
-        if self._token_index is not None:
-            self._token_index[token] = encoded_filename
+        with self._lock:
+            if self._token_index is not None:
+                self._token_index[token] = encoded_filename
 
         return encoded_filename, meta
 
-    def read_file(self, encoded_filename: str) -> Optional[bytes]:
+    def _delete_locked(
+        self,
+        encoded_filename: str,
+        *,
+        expected_share_mode: Literal["file", "voice"],
+        require_public: bool = False,
+    ) -> DeleteResult | None:
+        """
+        持锁硬删：严格先删磁盘内容文件，再删 .meta，最后弹出 _token_index
+
+        若磁盘内容文件 unlink 抛出非 FileNotFoundError 的 OSError，立即中止并向上抛出，
+        保留 .meta 与索引以阻止降级读路径把无 meta 孤儿文件放出去。
+        """
+        name = self._safe_encoded_name(encoded_filename)
+        if name is None:
+            return None
+
+        meta_path = self.get_meta_path(name)
+        if not meta_path.exists():
+            return None
+
+        meta = self.get_meta(name)
+        if meta is None:
+            return None
+
+        if meta.share_mode != expected_share_mode:
+            return None
+
+        if require_public and meta.protected:
+            return None
+
+        was_expired = self.is_expired(meta)
+
+        content_path = self.get_file_path(name)
+        content_removed = False
+        if content_path is not None:
+            try:
+                content_path.unlink()
+                content_removed = True
+            except FileNotFoundError:
+                content_removed = False
+
+        try:
+            meta_path.unlink()
+        except FileNotFoundError:
+            pass
+
+        if (
+            self._token_index is not None
+            and meta.token
+            and self._token_index.get(meta.token) == name
+        ):
+            self._token_index.pop(meta.token, None)
+
+        return DeleteResult(
+            share_mode=meta.share_mode,
+            title=meta.title,
+            original_filename=meta.original_filename,
+            file_size=meta.file_size,
+            upload_time=meta.upload_time,
+            content_removed=content_removed,
+            was_expired=was_expired,
+        )
+
+    def delete_by_token(
+        self,
+        token: str,
+        *,
+        expected_share_mode: Literal["file", "voice"],
+    ) -> DeleteResult | None:
+        """按访问凭据撤销并硬删指定命名空间的文件或语音分享"""
+        if not token:
+            return None
+
+        with self._lock:
+            encoded_filename = self.find_by_token(token)
+            if not encoded_filename:
+                return None
+            return self._delete_locked(
+                encoded_filename,
+                expected_share_mode=expected_share_mode,
+                require_public=False,
+            )
+
+    def delete_by_encoded(
+        self,
+        encoded_filename: str,
+        *,
+        expected_share_mode: Literal["file", "voice"] = "file",
+        require_public: bool = True,
+    ) -> DeleteResult | None:
+        """按编码文件名撤销并硬删公开文件"""
+        with self._lock:
+            return self._delete_locked(
+                encoded_filename,
+                expected_share_mode=expected_share_mode,
+                require_public=require_public,
+            )
+
+    def purge_expired_contents(
+        self,
+        grace_seconds: int,
+        now: datetime | None = None,
+    ) -> int:
+        """
+        清盘到期超过宽限期的磁盘内容文件，并保留元信息作为 410 墓碑
+
+        仅移除数据文件内容与回写 content_purged_at，保留 .meta.{encoded}.json
+        与内存 _token_index 映射以维持 O(1) 410 响应。
+        """
+        effective_grace = max(0, int(grace_seconds))
+        if not self.data_dir.exists():
+            return 0
+
+        purged_count = 0
+        for meta_path in list(self.data_dir.glob(f"{META_PREFIX}*{META_SUFFIX}")):
+            encoded_filename = meta_path.name[len(META_PREFIX) : -len(META_SUFFIX)]
+            name = self._safe_encoded_name(encoded_filename)
+            if name is None:
+                continue
+
+            meta = self.get_meta(name)
+            if meta is None or meta.expires_at is None or meta.content_purged_at is not None:
+                continue
+
+            current = self._align_now(now, meta.expires_at)
+            if current < meta.expires_at + timedelta(seconds=effective_grace):
+                continue
+
+            with self._lock:
+                # 持锁复查磁盘状态，避免并发 DELETE 删掉 meta 后被清盘写回复活
+                if not meta_path.exists():
+                    continue
+                locked_meta = self.get_meta(name)
+                if (
+                    locked_meta is None
+                    or locked_meta.expires_at is None
+                    or locked_meta.content_purged_at is not None
+                ):
+                    continue
+
+                locked_now = self._align_now(now, locked_meta.expires_at)
+                if locked_now < locked_meta.expires_at + timedelta(seconds=effective_grace):
+                    continue
+
+                content_path = self.get_file_path(name)
+                if content_path is not None:
+                    try:
+                        content_path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        logger.exception("Failed to purge expired content file: %s", name)
+                        continue
+
+                updated_meta = locked_meta.model_copy(update={"content_purged_at": locked_now})
+                try:
+                    self._write_meta_atomic(meta_path, updated_meta)
+                except OSError:
+                    logger.exception("Failed to update purged tombstone metadata: %s", name)
+                    continue
+
+                purged_count += 1
+
+        if purged_count > 0:
+            logger.info(
+                "Purged %d expired file content(s) (grace_seconds=%d)",
+                purged_count,
+                effective_grace,
+            )
+
+        return purged_count
+
+    def read_file(self, encoded_filename: str) -> bytes | None:
         """
         读取文件内容
 
@@ -398,13 +629,8 @@ class FileService:
         Args:
             file_path: 文件路径
         """
-        # 获取当前权限
         current_mode = file_path.stat().st_mode
-
-        # 移除所有执行权限（用户、组、其他）
         new_mode = current_mode & ~0o111
-
-        # 设置新权限
         file_path.chmod(new_mode)
 
 

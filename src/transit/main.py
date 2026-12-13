@@ -3,11 +3,11 @@ FastAPI 主应用
 文件中转服务入口
 """
 
-import time
 import logging
+import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Query, Request, Response
+from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
@@ -18,6 +18,7 @@ from .routers.files import router as files_router
 from .routers.pages import router as pages_router
 from .routers.stats import router as stats_router
 from .routers.voice import router as voice_router
+from .services.expiry_sweeper import expiry_sweeper
 from .skill_doc import load_skill_markdown
 from .stats.collector import (
     AccessLogEvent,
@@ -46,10 +47,13 @@ async def lifespan(app: FastAPI):
     print(f"📁 Data directory: {settings.data_dir.absolute()}")
     print(f"🔌 Service port: {settings.port}")
     await stats_collector.start()
+    if settings.expiry_sweep_enabled:
+        await expiry_sweeper.start()
 
     yield
 
     # 关闭时
+    await expiry_sweeper.stop()
     await stats_collector.stop()
     print(f"👋 {settings.app_name} shutting down...")
 

@@ -4,7 +4,7 @@
 # - 后端服务（transit）监听 127.0.0.1:9000
 # - Caddy 作为反向代理，通过不同端口和方法控制读写权限
 # - 容器暴露端口：
-#   - 写端口 9202（仅允许 POST/PUT）
+#   - 写端口 9202（仅允许 POST/PUT/DELETE）
 #   - 读端口 9201（仅允许 GET/HEAD）
 #   - 读写端口 9200（支持所有方法）
 
@@ -18,11 +18,11 @@
     }
 }
 
-# 写端口（9202）- 仅允许 POST 和 PUT 方法
+# 写端口（9202）- 仅允许 POST、PUT 和 DELETE 方法
 :9202 {
-    # 拒绝非允许的请求（非公共路径的 GET，且非 POST/PUT）
+    # 拒绝非允许的请求（非公共路径的 GET，且非 POST/PUT/DELETE）
     @denied {
-        expression !({path} in ['/', '/health'] && {method} == 'GET' || {method} in ['POST', 'PUT'])
+        expression !({path} in ['/', '/health'] && {method} == 'GET' || {method} in ['POST', 'PUT', 'DELETE'])
     }
     
     respond @denied "Method Not Allowed" 405 {

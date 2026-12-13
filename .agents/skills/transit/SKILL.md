@@ -80,7 +80,7 @@ curl -fsS -H "Authorization: Bearer $WRITE_TOKEN" \
 curl -fsS -H "Authorization: Bearer $WRITE_TOKEN" \
   -F file=@./report.pdf -F path=/public "{base}/"
 
-# 可选：expires_in 秒；过期后 410，磁盘不自动删
+# 可选：expires_in 秒；过期后返回 410，超过宽限期（默认 300s）自动删磁盘内容并保留 410 墓碑
 curl -fsS -H "Authorization: Bearer $WRITE_TOKEN" \
   -F file=@./report.pdf -F expires_in=3600 "{base}/"
 ```
@@ -91,7 +91,7 @@ curl -fsS -H "Authorization: Bearer $WRITE_TOKEN" \
 
 - 受保护：`GET {base}/protect/{token}/{filename}`（旧别名 `/f/...`）
 - 公开：`GET {base}/public/{encoded}/{filename}`
-- 链接自足，**不要**再带全局读 token；公网若返回 http 链接，curl 加 `-L` 跟随 https。
+- 链接自足，**不要**再带全局读 token；启用 HTTPS 或上游反代透传 `X-Forwarded-Proto: https` 时，服务直接返回 `https://` 分享链接。
 
 ### 语音分享（网页可播、不可下载）
 
@@ -109,6 +109,25 @@ curl -fsS -X PUT -H "Authorization: Bearer $WRITE_TOKEN" \
 
 - 推荐格式：`.mp3`、`.m4a`、`.aac`、`.wav`（全端兼容性最佳）；`.ogg`/`.oga`/`.opus`/`.webm`/`.flac` 允许上传并附带 iOS 兼容提示；`.amr`/`.silk` 与非音频文件返回 `400`。
 - 返回 `play_url`（`{base}/v/{token}`），网页内采用自定义播放器与 L2 短效票据 + `HttpOnly` Cookie 播放；该资源在 `/protect`、`/f`、`/public` 均返回 `404`，旧编码名直链返回 `403`。
+
+### 撤销 / 删除分享
+
+需携带写凭据 `$WRITE_TOKEN`（支持经 Caddy `9202` 写端口或 `9200` 服务端口发起 `DELETE`）：
+
+```bash
+# 撤销语音分享（仅允许删除 share_mode == "voice"）
+curl -fsS -X DELETE -H "Authorization: Bearer $WRITE_TOKEN" "{base}/v/{token}"
+
+# 撤销普通文件（受保护或公开文件均可走 token；兼容 /protect/{token}/{filename} 与 /f/...）
+curl -fsS -X DELETE -H "Authorization: Bearer $WRITE_TOKEN" "{base}/protect/{token}"
+
+# 撤销公开文件（按编码名；受保护文件或语音分享走此路径返回 404）
+curl -fsS -X DELETE -H "Authorization: Bearer $WRITE_TOKEN" "{base}/public/{encoded}"
+```
+
+- 成功返回 `200 OK` + `Cache-Control: no-store` JSON 回执（含 `deleted`、`share_mode`、`title`、`original_filename`、`file_size`、`upload_time`、`content_removed`、`was_expired`，**不回显明文 `token`**）。
+- 命名空间不匹配、不存在或重复删除统一返回 `404`；删后请立刻校验读接口（`GET /v/{token}`、`GET /protect/{token}/{filename}`、`GET /public/{encoded}/{filename}`）返回 `404`（语音已签发的 180s 短票据与 `/ticket` 续期同步立即失效）。
+- 本能力暂不含 `/pages` 页面删除。
 
 ### 发布页面（多文件用 zip）
 

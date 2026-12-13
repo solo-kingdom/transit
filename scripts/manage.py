@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 文件中转服务管理工具
-提供文件统计、列表与清理（含过期文件清理）等管理功能
+提供文件统计、列表、单文件删除与清理（含过期/清盘墓碑清理）等管理功能
 """
 
 import argparse
@@ -56,6 +56,16 @@ def get_file_path_from_meta(meta_file: Path) -> Path:
     return meta_file.parent / filename
 
 
+def _is_safe_encoded_name(encoded_name: str) -> bool:
+    """校验编码文件名是否为单个普通路径段，且非隐藏/统计库文件"""
+    return (
+        bool(encoded_name)
+        and encoded_name == Path(encoded_name).name
+        and not encoded_name.startswith(".")
+        and encoded_name not in {"stats.db", "stats.db-wal", "stats.db-shm"}
+    )
+
+
 def is_meta_expired(meta: dict, now: datetime | None = None) -> bool:
     """判断元信息记录是否已超过 expires_at"""
     raw = meta.get("expires_at")
@@ -74,6 +84,22 @@ def is_meta_expired(meta: dict, now: datetime | None = None) -> bool:
     return current >= expires_at
 
 
+def is_tombstone(meta_file: Path, meta: dict) -> bool:
+    """判断元信息记录是否为内容已清盘的 410 墓碑"""
+    if meta.get("content_purged_at"):
+        return True
+    return is_meta_expired(meta) and not get_file_path_from_meta(meta_file).exists()
+
+
+def get_actual_disk_size(meta_file: Path) -> int:
+    """读取磁盘上现存内容文件的真实字节数（已清盘墓碑记为 0）"""
+    file_path = get_file_path_from_meta(meta_file)
+    try:
+        return file_path.stat().st_size if file_path.exists() else 0
+    except OSError:
+        return 0
+
+
 def cmd_stats(args):
     """统计文件信息"""
     data_dir = get_data_dir()
@@ -88,6 +114,7 @@ def cmd_stats(args):
     total_size = 0
     voice_files = 0
     expired_files = 0
+    purged_tombstones = 0
     user_stats: dict[str, dict[str, int]] = {}
 
     for meta_file in meta_files:
@@ -96,15 +123,17 @@ def cmd_stats(args):
             continue
 
         username = meta.get("username", "unknown")
-        file_size = int(meta.get("file_size", 0) or 0)
+        disk_size = get_actual_disk_size(meta_file)
         share_mode = meta.get("share_mode", "file")
 
         total_files += 1
-        total_size += file_size
+        total_size += disk_size
         if share_mode == "voice":
             voice_files += 1
         if is_meta_expired(meta):
             expired_files += 1
+        if is_tombstone(meta_file, meta):
+            purged_tombstones += 1
 
         if username not in user_stats:
             user_stats[username] = {
@@ -113,7 +142,7 @@ def cmd_stats(args):
             }
 
         user_stats[username]["file_count"] += 1
-        user_stats[username]["total_size"] += file_size
+        user_stats[username]["total_size"] += disk_size
 
     print("\n" + "=" * 60)
     print("📊 文件统计信息")
@@ -132,6 +161,7 @@ def cmd_stats(args):
         print(f"   总文件数: {total_files}")
         print(f"   语音分享数: {voice_files}")
         print(f"   已过期文件数: {expired_files}")
+        print(f"   已清盘墓碑数: {purged_tombstones}")
         print(f"   总大小: {format_size(total_size)}")
         print(f"   用户数: {len(user_stats)}")
 
@@ -199,6 +229,8 @@ def cmd_clean(args):
     )
 
     deleted_files = 0
+    deleted_metas = 0
+    cleaned_tombstones = 0
     deleted_size = 0
     errors = 0
 
@@ -225,14 +257,15 @@ def cmd_clean(args):
         return
 
     if not args.force:
-        print(f"\n⚠️  警告: 将要删除 {len(targets)} 个文件")
+        print(f"\n⚠️  警告: 将要删除 {len(targets)} 条记录")
         confirm = input("确认删除? (yes/no): ")
         if confirm.lower() != "yes":
             print("❌ 取消删除")
             return
 
-    for meta_file, _ in targets:
+    for meta_file, meta in targets:
         try:
+            tombstone = is_tombstone(meta_file, meta)
             file_path = get_file_path_from_meta(meta_file)
 
             if file_path.exists():
@@ -243,12 +276,16 @@ def cmd_clean(args):
 
             if meta_file.exists():
                 meta_file.unlink()
+                deleted_metas += 1
+                if tombstone:
+                    cleaned_tombstones += 1
         except OSError as e:
             print(f"❌ 删除失败: {meta_file.name} - {e}")
             errors += 1
 
     print("\n✅ 清理完成:")
     print(f"   删除文件数: {deleted_files}")
+    print(f"   清理元信息/墓碑数: {deleted_metas}（其中已清盘墓碑: {cleaned_tombstones}）")
     print(f"   释放空间: {format_size(deleted_size)}")
 
     if errors > 0:
@@ -262,10 +299,56 @@ def cmd_list(args):
     data_dir = get_data_dir()
 
     if not data_dir.exists():
-        print(f"❌ 数据目录不存在: {data_dir}")
+        if args.as_json:
+            print(json.dumps({"error": f"数据目录不存在: {data_dir}"}, ensure_ascii=False))
+        else:
+            print(f"❌ 数据目录不存在: {data_dir}")
         sys.exit(1)
 
     meta_files = get_meta_files(data_dir, args.username)
+    entries: list[dict[str, object]] = []
+
+    for meta_file in sorted(meta_files):
+        meta = load_meta(meta_file)
+        if not meta:
+            continue
+
+        expired = is_meta_expired(meta)
+        tombstone = is_tombstone(meta_file, meta)
+        if tombstone:
+            status_tag = "[已过期·已清盘墓碑]"
+            status_code = "purged_tombstone"
+        elif expired:
+            status_tag = "[已过期·待清盘]"
+            status_code = "expired_pending_purge"
+        else:
+            status_tag = ""
+            status_code = "active"
+
+        entries.append(
+            {
+                "encoded_filename": meta.get("encoded_filename", "unknown"),
+                "original_filename": meta.get("original_filename", "unknown"),
+                "token": meta.get("token", ""),
+                "title": meta.get("title", ""),
+                "protected": bool(meta.get("protected", True)),
+                "share_mode": meta.get("share_mode", "file"),
+                "file_size": int(meta.get("file_size", 0) or 0),
+                "disk_size": get_actual_disk_size(meta_file),
+                "upload_time": meta.get("upload_time", "unknown"),
+                "expires_at": meta.get("expires_at"),
+                "content_purged_at": meta.get("content_purged_at"),
+                "expired": expired,
+                "tombstone": tombstone,
+                "status": status_code,
+                "status_label": status_tag or "正常",
+                "remote_address": meta.get("remote_address", "unknown"),
+            }
+        )
+
+    if args.as_json:
+        print(json.dumps(entries, ensure_ascii=False, indent=2))
+        return
 
     print("\n" + "=" * 60)
     print("📁 文件列表")
@@ -274,33 +357,141 @@ def cmd_list(args):
     if args.username:
         print(f"\n👤 用户: {args.username}")
 
-    if not meta_files:
+    if not entries:
         print("\n   无文件")
     else:
         print()
-        for meta_file in sorted(meta_files):
-            meta = load_meta(meta_file)
-            if not meta:
-                continue
-
-            share_mode = meta.get("share_mode", "file")
-            expires_raw = meta.get("expires_at")
+        for item in entries:
+            expires_raw = item["expires_at"]
+            status_tag = "" if item["status"] == "active" else f" [{item['status_label'][1:-1]}]"
             if expires_raw:
-                status = " [已过期]" if is_meta_expired(meta) else ""
-                expiry_desc = f"{expires_raw}{status}"
+                expiry_desc = f"{expires_raw}{status_tag}"
+            elif status_tag:
+                expiry_desc = f"永不过期{status_tag}"
             else:
                 expiry_desc = "永不过期"
 
-            print(f"   📄 {meta.get('encoded_filename', 'unknown')}")
-            print(f"      原始文件名: {meta.get('original_filename', 'unknown')}")
-            print(f"      分享模式: {share_mode}")
-            print(f"      大小: {format_size(meta.get('file_size', 0))}")
-            print(f"      上传时间: {meta.get('upload_time', 'unknown')}")
+            print(f"   📄 {item['encoded_filename']}")
+            print(f"      原始文件名: {item['original_filename']}")
+            print(f"      分享模式: {item['share_mode']}")
+            print(f"      访问凭据: {item['token'] or '(无)'}")
+            print(f"      标题: {item['title'] or '(无)'}")
+            print(f"      受保护: {'是' if item['protected'] else '否'}")
+            print(
+                f"      大小: {format_size(int(item['file_size']))} "
+                f"(磁盘: {format_size(int(item['disk_size']))})"
+            )
+            print(f"      上传时间: {item['upload_time']}")
             print(f"      过期时间: {expiry_desc}")
-            print(f"      来源 IP: {meta.get('remote_address', 'unknown')}")
+            print(f"      来源 IP: {item['remote_address']}")
             print()
 
     print("=" * 60 + "\n")
+
+
+def _emit_delete_error(as_json: bool, message: str) -> None:
+    if as_json:
+        print(json.dumps({"deleted": False, "error": message}, ensure_ascii=False))
+    else:
+        print(f"❌ {message}")
+
+
+def _find_delete_target(
+    data_dir: Path,
+    *,
+    token: str | None,
+    encoded: str | None,
+) -> tuple[Path, dict] | None:
+    for meta_file in get_meta_files(data_dir):
+        meta = load_meta(meta_file)
+        if not meta:
+            continue
+        if token is not None and meta.get("token") == token:
+            return meta_file, meta
+        if encoded is not None and (
+            meta.get("encoded_filename") == encoded
+            or meta_file.name == f".meta.{encoded}.json"
+        ):
+            return meta_file, meta
+    return None
+
+
+def cmd_delete(args):
+    """按 token 或 encoded_filename 删除单个文件与元信息"""
+    if args.as_json and not args.yes:
+        _emit_delete_error(True, "--json 模式必须同时传入 --yes")
+        sys.exit(1)
+
+    data_dir = get_data_dir()
+    if not data_dir.exists():
+        _emit_delete_error(args.as_json, f"数据目录不存在: {data_dir}")
+        sys.exit(1)
+
+    if args.encoded is not None and not _is_safe_encoded_name(args.encoded):
+        _emit_delete_error(args.as_json, f"非法编码文件名: {args.encoded}")
+        sys.exit(1)
+
+    target = _find_delete_target(data_dir, token=args.token, encoded=args.encoded)
+    if target is None:
+        _emit_delete_error(args.as_json, "未找到匹配的文件或元信息记录")
+        sys.exit(1)
+
+    meta_file, meta = target
+
+    if not args.yes:
+        print("\n⚠️  即将永久删除以下记录:")
+        print(f"   原始文件名: {meta.get('original_filename', '')}")
+        print(f"   编码文件名: {meta.get('encoded_filename', '')}")
+        print(f"   分享模式: {meta.get('share_mode', 'file')}")
+        if meta.get("title"):
+            print(f"   标题: {meta['title']}")
+        confirm = input("确认删除? (yes/no): ")
+        if confirm.strip().lower() != "yes":
+            print("❌ 取消删除")
+            return
+
+    file_path = get_file_path_from_meta(meta_file)
+    content_removed = False
+    try:
+        if file_path.exists():
+            file_path.unlink()
+            content_removed = True
+    except FileNotFoundError:
+        content_removed = False
+    except OSError as e:
+        _emit_delete_error(args.as_json, f"删除内容文件失败: {e}")
+        sys.exit(1)
+
+    try:
+        if meta_file.exists():
+            meta_file.unlink()
+    except OSError as e:
+        _emit_delete_error(args.as_json, f"删除元信息文件失败: {e}")
+        sys.exit(1)
+
+    payload = {
+        "deleted": True,
+        "share_mode": meta.get("share_mode", "file"),
+        "title": meta.get("title", ""),
+        "original_filename": meta.get("original_filename", ""),
+        "file_size": int(meta.get("file_size", 0) or 0),
+        "upload_time": meta.get("upload_time", ""),
+        "content_removed": content_removed,
+        "was_expired": is_meta_expired(meta),
+    }
+
+    if args.as_json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return
+
+    print("\n✅ 删除成功:")
+    print(f"   分享模式: {payload['share_mode']}")
+    print(f"   原始文件名: {payload['original_filename']}")
+    if payload["title"]:
+        print(f"   标题: {payload['title']}")
+    print(f"   文件大小: {format_size(int(payload['file_size']))}")
+    print(f"   已移除内容文件: {'是' if content_removed else '否（已清盘墓碑）'}")
+    print(f"   删除前已过期: {'是' if payload['was_expired'] else '否'}")
 
 
 def format_size(size_bytes: int) -> str:
@@ -320,14 +511,19 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
-  # 统计所有文件信息
+  # 统计所有文件信息（含已清盘墓碑数）
   python manage.py stats
 
-  # 列出所有文件（含 share_mode 与过期时间）
+  # 列出所有文件（含 token、title、protected 与状态标记）
   python manage.py list
+  python manage.py list --json
 
-  # 清理所有已过期文件（无需等待天数）
-  python manage.py clean --expired --force
+  # 按凭据或编码文件名删除单个文件
+  python manage.py delete --token <token> --yes --json
+  python manage.py delete --encoded <encoded_filename> --yes
+
+  # 清理所有已过期文件及墓碑
+  python manage.py clean --expired --yes
 
   # 清理 7 天前的所有文件
   python manage.py clean --days 7
@@ -345,12 +541,32 @@ def main():
     clean_parser.add_argument("-u", "--username", help="指定用户名")
     clean_parser.add_argument("--days", type=int, help="清理指定天数前的文件")
     clean_parser.add_argument("--expired", action="store_true", help="仅清理已过期文件")
-    clean_parser.add_argument("--force", action="store_true", help="强制删除，不需要确认")
+    clean_parser.add_argument(
+        "--force",
+        "--yes",
+        dest="force",
+        action="store_true",
+        help="强制删除，不需要确认",
+    )
     clean_parser.set_defaults(func=cmd_clean)
 
     list_parser = subparsers.add_parser("list", help="列出文件")
     list_parser.add_argument("-u", "--username", help="指定用户名")
+    list_parser.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 格式输出")
     list_parser.set_defaults(func=cmd_list)
+
+    delete_parser = subparsers.add_parser("delete", help="删除单个文件或语音分享")
+    delete_group = delete_parser.add_mutually_exclusive_group(required=True)
+    delete_group.add_argument("--token", help="访问凭据")
+    delete_group.add_argument("--encoded", help="编码文件名")
+    delete_parser.add_argument("--yes", action="store_true", help="跳过交互确认直接删除")
+    delete_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="以 JSON 格式输出结果（需配合 --yes）",
+    )
+    delete_parser.set_defaults(func=cmd_delete)
 
     args = parser.parse_args()
 

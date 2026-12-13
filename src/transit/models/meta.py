@@ -3,7 +3,7 @@
 """
 
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Literal
 
 from pydantic import BaseModel
 
@@ -39,7 +39,10 @@ class FileMeta(BaseModel):
 
     # 文件过期时间；为空表示永不过期
     # 本次变更前写入的元信息文件没有这个字段，默认 None（即不过期）
-    expires_at: Optional[datetime] = None
+    expires_at: datetime | None = None
+
+    # 到期清盘时间（仅删除磁盘内容文件，保留元信息作为 410 墓碑）；None 表示尚未清盘
+    content_purged_at: datetime | None = None
 
     # 分享类型：file（普通文件中转）或 voice（语音网页播放）
     share_mode: Literal["file", "voice"] = "file"
