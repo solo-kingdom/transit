@@ -12,6 +12,7 @@
 - 🤖 **Agent Skill** - 仓内 `.agents/skills/transit/SKILL.md`；运行中 `GET /skill.md`，根路径嵌入同一文件
 - ⏳ **可设有效期** - 上传时可指定保留时长，过期后链接返回 `410 Gone`；默认永不过期
 - 📄 **按类型展示** - 文本、图片、音视频与 PDF 在浏览器直接展示或播放，其余触发下载；音视频支持分段请求（Range）
+- 🎙️ **语音分享** - `POST /voice` 生成 `/v/{token}` 网页播放链接，自定义播放器（进度拖动/倍速/倒计时）+ L2 短效票据防直链抓取，封堵下载绕过
 - 📊 **元信息管理** - 记录文件上传时间、来源 IP、文件大小等元信息
 - 🛠️ **管理工具** - 提供命令行管理工具，支持统计、清理等功能
 - 🛡️ **安全防护** - 自动移除文件执行权限，防止恶意文件
@@ -278,6 +279,10 @@ curl http://localhost:9200/AbCdEf123456.txt/file.txt/meta
 
 - `POST /` - 上传文件（multipart；可选 `expires_in` / `path` / `protected`）
 - `PUT /` 和 `PUT /{upload_path}` - 上传文件（裸 body；可选 query `expires_in` / `path` / `protected`）
+- `POST /voice` 和 `PUT /voice/{filename}` - 上传语音分享（音频格式校验；可选 `expires_in` / `title`；需写凭据）
+- `GET /v/{token}` - 语音分享网页播放页（自定义播放器，种下 `HttpOnly` 会话 Cookie 与短效票据）
+- `GET /v/{token}/ticket` - 纯 GET 续期短效播放票据（兼容 `9201` 读端口）
+- `GET` / `HEAD /v/{token}/stream` - 语音播放流接口（校验短效票据、Cookie 与来源，支持 Range `206`）
 - `GET /protect/{token}/{original_filename}` - 受保护文件（上传默认返回形态）
 - `GET /public/{encoded_filename}/{original_filename}` - 公开文件
 - `GET /f/{token}/{original_filename}` - `/protect` 的兼容别名
@@ -294,6 +299,38 @@ curl http://localhost:9200/AbCdEf123456.txt/file.txt/meta
 - `GET /` - 根路径产品说明页（中英文，`?lang=en` 切英文）
 - `GET /health` - 健康检查
 - `GET /skill.md`（别名 `/skill`）- Agent Skill 原文（与根路径嵌入、仓内 `.agents/skills/transit/SKILL.md` 同一文件）
+
+### 语音分享（网页可播、不可下载）
+
+上传音频文件生成仅限网页在线试听的分享页 `/v/{token}`，复用现有的 per-file token 与 `expires_in` / `410` 时效体系，并采用 L2 增强防直链抓取防护。
+
+```bash
+# POST 上传音频（可选 title 标题、expires_in 有效期秒）
+curl -X POST http://localhost:9200/voice \
+  -H "Authorization: Bearer <write-token>" \
+  -F file=@voice.m4a \
+  -F title="团队周会语音" \
+  -F expires_in=3600
+
+# PUT 裸流上传音频
+curl -X PUT "http://localhost:9200/voice/voice.mp3?expires_in=3600" \
+  -H "Authorization: Bearer <write-token>" \
+  --data-binary @voice.mp3
+```
+
+返回示例：
+
+```json
+{
+  "play_url": "http://localhost:9200/v/8Kd2mQx1vTb7nR4pZ0aLcA",
+  "content_type": "audio/mp4",
+  "expires_at": "2026-10-19T20:35:09"
+}
+```
+
+- **音频格式与跨端兼容**：推荐 `.mp3`、`.m4a`、`.aac`、`.wav`（桌面与 iOS Safari 全版本原生支持）；`.ogg`、`.oga`、`.opus`、`.webm`、`.flac` 允许上传，响应会附带 `compatibility_warning` 提示较低版本 iOS 的兼容差异；`.amr`/`.silk` 及非音频文件返回 `400`。
+- **防直链与绕过封堵**：播放页采用自定义播放器并禁用右键与原生下载控件；音频流通过短效 HMAC 票据（默认 180 秒，且截断不超过分享有效期）+ `HttpOnly; SameSite=Lax` Cookie + `Sec-Fetch-Dest: document`/跨站请求拦截 + `Cache-Control: no-store` 保护，且 `/protect`、`/f`、`/public` 访问语音凭据一律返回 `404`，旧编码名直链返回 `403`。
+- **物理边界说明**：任何在浏览器中成功播放的音频都无法从根本上阻止系统内录或抓包，L2 方案用于消除下载入口、阻断直链抓取与浏览器持久化缓存。
 
 ### 页面托管
 
@@ -399,6 +436,9 @@ curl -X POST http://localhost:9200/pages/assets \
 | `AUTH_ENABLED`           | 是否启用认证              | false                |
 | `READ_TOKENS`            | 读 token 列表（逗号分隔） | -                    |
 | `WRITE_TOKENS`           | 写 token 列表（逗号分隔） | -                    |
+| `VOICE_SIGNING_SECRET`   | 语音播放票据 HMAC 密钥    | 空（进程内存随机）   |
+| `VOICE_TICKET_TTL_SECONDS` | 语音短效票据有效期（秒） | 180                  |
+| `VOICE_REQUIRE_COOKIE`   | 语音流是否强绑播放 Cookie | true                 |
 
 **端口说明**：
 
@@ -605,7 +645,10 @@ python manage.py clean --days 7
 python manage.py clean -u username --days 30
 
 # 强制清理（不需要确认）
-python manage.py clean --force
+python scripts/manage.py clean --force
+
+# 仅清理已过期的文件（含过期语音分享）
+python scripts/manage.py clean --expired --force
 ```
 
 ### 在 Docker 容器中使用

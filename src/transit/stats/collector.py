@@ -133,7 +133,7 @@ def should_skip_path(path: str, status_code: int = 200) -> bool:
 
 
 def normalize_route_template(request: Request, status_code: int = 200) -> str:
-    """提取 FastAPI 匹配后的路由模板；未匹配路由或方法不匹配(405)折叠为 /_unmatched"""
+    """提取 FastAPI 匹配后的路由模板并剥离 query；未匹配路由或方法不匹配(405)折叠为 /_unmatched"""
     route = request.scope.get("route")
     route_path = getattr(route, "path", None) if route is not None else None
     if not isinstance(route_path, str) or not route_path:
@@ -142,7 +142,7 @@ def normalize_route_template(request: Request, status_code: int = 200) -> str:
         methods = getattr(route, "methods", None)
         if methods and request.method.upper() not in methods:
             return UNMATCHED_ROUTE
-    return route_path
+    return route_path.split("?", 1)[0]
 
 
 def resolve_auth_outcome(status_code: int) -> str:

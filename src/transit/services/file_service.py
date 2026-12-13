@@ -10,7 +10,7 @@ import shutil
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from ..config import settings
 from ..content import detect_content_type
@@ -110,8 +110,8 @@ class FileService:
         """
         校验编码文件名
 
-        必须是单个普通路径段，且不是元信息文件本身——元信息与文件同目录，且带
-        per-file 访问凭据，能按名取到它就等于拿到了该文件的凭据。
+        必须是单个普通路径段，且不是元信息文件、隐藏文件或统计数据库——元信息与文件同目录，
+        且带 per-file 访问凭据，能按名取到它就等于拿到了该文件的凭据。
 
         Args:
             encoded_filename: 客户端给出的编码文件名
@@ -122,10 +122,11 @@ class FileService:
         if not encoded_filename or encoded_filename != Path(encoded_filename).name:
             return None
 
-        if encoded_filename in {".", ".."}:
-            return None
-
-        if encoded_filename.startswith(META_PREFIX):
+        if encoded_filename.startswith(".") or encoded_filename in {
+            "stats.db",
+            "stats.db-wal",
+            "stats.db-shm",
+        }:
             return None
 
         return encoded_filename
@@ -184,6 +185,9 @@ class FileService:
         content_type: str,
         expires_in: Optional[int] = None,
         protected: bool = True,
+        share_mode: Literal["file", "voice"] = "file",
+        allow_download: bool = True,
+        title: str = "",
     ) -> FileMeta:
         """
         保存文件元信息
@@ -197,6 +201,9 @@ class FileService:
             content_type: 内容类型
             expires_in: 有效期（秒）；None 表示永不过期
             protected: 是否受保护（/protect）；False 时走 /public
+            share_mode: 分享类型（file | voice）
+            allow_download: 是否允许直接下载（语音分享固定 False）
+            title: 可选展示标题
 
         Returns:
             文件元信息对象
@@ -212,6 +219,9 @@ class FileService:
             protected=protected,
             content_type=content_type,
             expires_at=now + timedelta(seconds=expires_in) if expires_in else None,
+            share_mode=share_mode,
+            allow_download=allow_download,
+            title=title,
         )
 
         meta_path = self.get_meta_path(encoded_filename)
@@ -278,6 +288,10 @@ class FileService:
         declared_content_type: Optional[str] = None,
         expires_in: Optional[int] = None,
         protected: bool = True,
+        share_mode: Literal["file", "voice"] = "file",
+        allow_download: bool = True,
+        title: str = "",
+        content_type_override: Optional[str] = None,
     ) -> tuple[str, FileMeta]:
         """
         保存上传的文件
@@ -289,6 +303,10 @@ class FileService:
             declared_content_type: 上传请求声明的内容类型（仅在扩展名推导不出时采用）
             expires_in: 有效期（秒）；None 表示永不过期
             protected: 是否受保护；默认 True（/protect）
+            share_mode: 分享类型（file | voice）
+            allow_download: 是否允许直接下载
+            title: 可选展示标题
+            content_type_override: 显式覆盖判定的 MIME 类型（供语音模式使用）
 
         Returns:
             元组：(编码后的文件名, 文件元信息)
@@ -318,7 +336,9 @@ class FileService:
 
         # 生成访问凭据与内容类型
         token = self.generate_token()
-        content_type = detect_content_type(original_filename, declared_content_type)
+        content_type = content_type_override or detect_content_type(
+            original_filename, declared_content_type
+        )
 
         # 保存元信息
         meta = self.save_meta(
@@ -330,6 +350,9 @@ class FileService:
             content_type=content_type,
             expires_in=expires_in,
             protected=protected,
+            share_mode=share_mode,
+            allow_download=allow_download,
+            title=title,
         )
 
         # 写入索引，使新文件立刻可被反查到

@@ -48,10 +48,10 @@ async def access_public_file(
     """
     公开文件访问
 
-    仅当元信息标记为未保护时可取；受保护文件不能借编码名绕过。
+    仅当元信息标记为未保护且允许下载时可取；受保护文件或语音分享不能借编码名绕过。
     """
     meta = file_service.get_meta(encoded_filename)
-    if meta is None or meta.protected:
+    if meta is None or meta.protected or meta.share_mode == "voice" or not meta.allow_download:
         raise HTTPException(status_code=404, detail="File not found")
 
     return _file_response(encoded_filename, original_filename)
@@ -73,8 +73,8 @@ async def access_protected_file(
         raise HTTPException(status_code=404, detail="File not found")
 
     meta = file_service.get_meta(encoded_filename)
-    # 公开文件也可凭 token 访问（上传时仍会生成 token）；缺失 meta 按不存在处理
-    if meta is None:
+    # 公开文件也可凭 token 访问；语音分享与禁止下载资源屏蔽；缺失 meta 按不存在处理
+    if meta is None or meta.share_mode == "voice" or not meta.allow_download:
         raise HTTPException(status_code=404, detail="File not found")
 
     return _file_response(encoded_filename, original_filename)

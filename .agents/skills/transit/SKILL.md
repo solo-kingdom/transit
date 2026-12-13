@@ -93,6 +93,23 @@ curl -fsS -H "Authorization: Bearer $WRITE_TOKEN" \
 - 公开：`GET {base}/public/{encoded}/{filename}`
 - 链接自足，**不要**再带全局读 token；公网若返回 http 链接，curl 加 `-L` 跟随 https。
 
+### 语音分享（网页可播、不可下载）
+
+```bash
+# POST 上传音频（可选 title、expires_in 秒；返回 play_url: {base}/v/{token}）
+curl -fsS -H "Authorization: Bearer $WRITE_TOKEN" \
+  -F file=@./voice.m4a -F title=会议语音 -F expires_in=3600 \
+  "{base}/voice"
+
+# PUT 裸流上传音频
+curl -fsS -X PUT -H "Authorization: Bearer $WRITE_TOKEN" \
+  --data-binary @./voice.mp3 \
+  "{base}/voice/voice.mp3?expires_in=3600"
+```
+
+- 推荐格式：`.mp3`、`.m4a`、`.aac`、`.wav`（全端兼容性最佳）；`.ogg`/`.oga`/`.opus`/`.webm`/`.flac` 允许上传并附带 iOS 兼容提示；`.amr`/`.silk` 与非音频文件返回 `400`。
+- 返回 `play_url`（`{base}/v/{token}`），网页内采用自定义播放器与 L2 短效票据 + `HttpOnly` Cookie 播放；该资源在 `/protect`、`/f`、`/public` 均返回 `404`，旧编码名直链返回 `403`。
+
 ### 发布页面（多文件用 zip）
 
 ```bash
@@ -136,5 +153,5 @@ curl -fsS "{base}/skill.md" -o transit-SKILL.md
 
 - 已选定并复述 `id` + `base_url`（或已向用户确认）。
 - 写操作使用该实例的写 token，且未把密钥写入文件。
-- 上传/发布响应里的 URL 与预期命名空间一致（`/protect` / `/public` / `/pages`）。
+- 上传/发布响应里的 URL 与预期命名空间一致（`/protect` / `/public` / `/pages` / `/v`）。
 - 若改了实例台账，已保存且能列出最新条目。

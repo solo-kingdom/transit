@@ -17,6 +17,7 @@ from .routers.access import router as access_router
 from .routers.files import router as files_router
 from .routers.pages import router as pages_router
 from .routers.stats import router as stats_router
+from .routers.voice import router as voice_router
 from .skill_doc import load_skill_markdown
 from .stats.collector import (
     AccessLogEvent,
@@ -170,10 +171,11 @@ app.add_middleware(
 )
 
 # 注册路由
-# 顺序敏感：文件路由的下载路径首段是变量，会吃掉 /public、/protect、/f、/pages、/stats
-# 这类路径，必须让访问、页面托管与统计路由先注册，否则它们会静默落到文件路由上
+# 顺序敏感：文件路由的下载路径首段是变量，会吃掉 /public、/protect、/f、/v、/pages、/stats
+# 这类路径，必须让访问、语音、页面托管与统计路由先注册，否则它们会静默落到文件路由上
 app.include_router(stats_router, tags=["stats"])
 app.include_router(access_router, tags=["access"])
+app.include_router(voice_router, tags=["voice"])
 app.include_router(pages_router, tags=["pages"])
 app.include_router(files_router, tags=["files"])
 

@@ -421,16 +421,22 @@ async def download_file(
     if not file_service.file_exists(encoded_filename):
         raise HTTPException(status_code=404, detail="File not found")
 
+    # 先校验元信息：语音分享或禁止下载资源直接 403，过期资源 410，避免先读盘泄露
+    meta = file_service.get_meta(encoded_filename)
+    if file_service.is_expired(meta):
+        raise HTTPException(status_code=410, detail="File has expired")
+
+    if meta and (meta.share_mode == "voice" or not meta.allow_download):
+        raise HTTPException(
+            status_code=403,
+            detail="Direct download is disabled for this resource",
+        )
+
     # 读取文件内容
     content = file_service.read_file(encoded_filename)
 
     if content is None:
         raise HTTPException(status_code=404, detail="File not found")
-
-    # 读取元信息以获取原始文件名
-    meta = file_service.get_meta(encoded_filename)
-    if file_service.is_expired(meta):
-        raise HTTPException(status_code=410, detail="File has expired")
 
     # 确定要使用的文件名
     if meta and meta.original_filename:

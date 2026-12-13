@@ -3,7 +3,7 @@
 """
 
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel
 
@@ -40,5 +40,14 @@ class FileMeta(BaseModel):
     # 文件过期时间；为空表示永不过期
     # 本次变更前写入的元信息文件没有这个字段，默认 None（即不过期）
     expires_at: Optional[datetime] = None
+
+    # 分享类型：file（普通文件中转）或 voice（语音网页播放）
+    share_mode: Literal["file", "voice"] = "file"
+
+    # 是否允许下载；语音分享固定 False，用于封堵直链下载入口
+    allow_download: bool = True
+
+    # 可选展示标题（主要用于语音分享页展示）
+    title: str = ""
 
     # （已移除 username 和按用户名分目录的概念）

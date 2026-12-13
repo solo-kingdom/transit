@@ -12,6 +12,10 @@
     # 全局配置
     admin off
     auto_https off
+    servers {
+        # 信任私网与容器网段上游反代透传的 X-Forwarded-*（保留外层 HTTPS 的 X-Forwarded-Proto）
+        trusted_proxies static private_ranges
+    }
 }
 
 # 写端口（9202）- 仅允许 POST 和 PUT 方法

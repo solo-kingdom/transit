@@ -135,6 +135,32 @@ curl -i http://localhost:9200/pages/guide
 
 被拒绝时不会留下半成品；替换已有页面时若中途失败，原内容会被恢复。
 
+## 语音分享（网页可播、不可下载）
+
+上传音频生成网页播放链接 `/v/{token}`，采用短效票据 + `HttpOnly` Cookie 防止直接抓链下载，复用 `expires_in` 时效机制（过期返回 `410`）。
+
+### 上传语音文件
+
+```bash
+# POST multipart 上传（推荐 .m4a 或 .mp3）
+curl -X POST http://localhost:9200/voice \
+  -H "Authorization: Bearer <write-token>" \
+  -F file=@meeting.m4a \
+  -F title="项目同步录音" \
+  -F expires_in=3600
+
+# 返回示例
+{"play_url":"http://localhost:9200/v/8Kd2mQx1vTb7nR4pZ0aLcA","content_type":"audio/mp4","expires_at":"2026-10-19T20:35:09"}
+
+# PUT 裸流上传（可走写端口 9202）
+curl -X PUT "http://localhost:9202/voice/meeting.mp3?expires_in=3600" \
+  -H "Authorization: Bearer <write-token>" \
+  --data-binary @meeting.mp3
+```
+
+- 非全端兼容格式（`.ogg`/`.oga`/`.opus`/`.webm`/`.flac`）会返回 `compatibility_warning` 提示 iOS 兼容风险；`.amr`/`.silk` 与非音频文件返回 `400`。
+- 打开返回的 `play_url` 即可在桌面或移动端网页直接播放（支持拖动进度、±15s、倍速切换及到期倒计时）；使用该链接 token 拼接 `/protect/...`、`/f/...` 或 `/public/...` 均返回 `404`。
+
 ## 文件上传
 
 **注意**：以下示例使用端口 `8000`（本地开发）。Docker 部署请使用 `9200`（服务端口）或 `9202`（写端口）。

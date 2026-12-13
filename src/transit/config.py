@@ -55,6 +55,12 @@ class Settings(BaseSettings):
     api_stats_lan_cidrs: str = ""
     api_stats_lan_hosts: str = ""
 
+    # 语音分享（L2 防直链播放）配置
+    # 短效播放票据 HMAC-SHA256 签名密钥；留空时仅在进程内存随机生成，不落盘到 data_dir
+    voice_signing_secret: str = ""
+    voice_ticket_ttl_seconds: int = 180
+    voice_require_cookie: bool = True
+
     @property
     def read_token_list(self) -> List[str]:
         """获取读 token 列表"""
